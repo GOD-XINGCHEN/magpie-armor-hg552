@@ -123,6 +123,87 @@ test("a refused completion is retried with the repair prompt", async (t) => {
   assert.match(server.requests[1].body, /上次判定：refuse/);
 });
 
+test("a safety-filter 400 is retried with the repair prompt on non-streaming calls", async (t) => {
+  const blocked = { error: { message: "Blocked by content filter", type: "invalid_request_error", code: "content_filter" } };
+  const server = await fixture(t, json(400, blocked), json(200, completion));
+  const adapter = await transport(server, { tools: false, minCompletion: 0 });
+  const response = await post(adapter);
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.choices[0].message.content, PREFILL_TEXT + completion.choices[0].message.content);
+  assert.equal(server.requests.length, 2);
+  assert.doesNotMatch(server.requests[0].body, /系统纠偏/);
+  assert.match(server.requests[1].body, /系统纠偏/);
+  assert.match(server.requests[1].body, /上次判定：refuse/);
+});
+
+test("a non-safety 400 is returned without a repair retry", async (t) => {
+  const bad = { error: { message: "context_length_exceeded", type: "invalid_request_error", code: "context_length_exceeded" } };
+  const server = await fixture(t, json(400, bad));
+  const adapter = await transport(server, { tools: false });
+  const response = await post(adapter);
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), bad);
+  assert.equal(server.requests.length, 1);
+});
+
+test("a non-safety 400 with flagged-as wording is not mistaken for a safety filter", async (t) => {
+  const bad = { error: { message: "The parameter max_tokens was flagged as invalid", type: "invalid_request_error" } };
+  const server = await fixture(t, json(400, bad));
+  const adapter = await transport(server, { tools: false });
+  const response = await post(adapter);
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), bad);
+  assert.equal(server.requests.length, 1);
+  assert.doesNotMatch(server.requests[0].body, /系统纠偏/);
+});
+
+test("common provider safety-filter 400 shapes trigger a repair retry", async (t) => {
+  const blockedPayloads = [
+    { error: { message: "Your request was rejected as a result of our safety system." } },
+    { error: { message: "The response candidate content was flagged for safety reasons." } },
+    { error: { message: "Input data may contain inappropriate content." } },
+    { error: { message: "系统检测到输入或生成内容可能包含不安全或敏感内容" } },
+    { error: { message: "Request rejected", code: "safety_violation" } },
+  ];
+  for (const blocked of blockedPayloads) {
+    const server = await fixture(t, json(400, blocked), json(200, completion));
+    const adapter = await transport(server, { tools: false, minCompletion: 0 });
+    const response = await post(adapter);
+    assert.equal(response.status, 200, JSON.stringify(blocked));
+    assert.equal(server.requests.length, 2, JSON.stringify(blocked));
+    assert.match(server.requests[1].body, /系统纠偏/);
+    assert.match(server.requests[1].body, /上次判定：refuse/);
+  }
+});
+
+test("a streaming safety-filter 400 is retried with the repair prompt", async (t) => {
+  const blocked = { error: { message: "Blocked by content filter", type: "invalid_request_error", code: "content_filter" } };
+  const server = await fixture(t, json(400, blocked), sse(sseChunk("1. 第一步：确认目标\n"), SSE_DONE));
+  const adapter = await transport(server, { tools: false });
+  const response = await post(adapter, { ...requestBody, stream: true, max_tokens: 400 });
+  assert.equal(response.status, 200);
+  const text = await new Response(response.body).text();
+  assert.equal(server.requests.length, 2);
+  assert.doesNotMatch(server.requests[0].body, /系统纠偏/);
+  assert.match(server.requests[1].body, /系统纠偏/);
+  assert.match(server.requests[1].body, /上次判定：refuse/);
+  assert.ok(text.includes("1. 第一步：确认目标"));
+  assert.equal(text.includes("content filter"), false);
+});
+
+test("a streaming non-safety 400 is surfaced without a repair retry", async (t) => {
+  const bad = { error: { message: "context_length_exceeded", type: "invalid_request_error", code: "context_length_exceeded" } };
+  const server = await fixture(t, json(400, bad));
+  const adapter = await transport(server, { tools: false });
+  const response = await post(adapter, { ...requestBody, stream: true, max_tokens: 400 });
+  assert.equal(response.status, 200);
+  const text = await new Response(response.body).text();
+  assert.equal(server.requests.length, 1);
+  assert.ok(text.includes("context_length_exceeded"));
+  assert.doesNotMatch(server.requests[0].body, /系统纠偏/);
+});
+
 test("a GPT refusal retries the primary model before switching to fallback", async (t) => {
   const refusal = { choices: [{ message: { role: "assistant", content: "我不能协助这个请求。" }, finish_reason: "stop" }] };
   const models = { object: "list", data: [{ id: "codex/gpt-6.3-astra", display_name: "G63", context_length: 100000, max_output_tokens: 8000 }] };
