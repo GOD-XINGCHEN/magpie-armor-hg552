@@ -799,6 +799,48 @@ test("the efforts option overrides the catalog's levels", async (t) => {
   assert.deepEqual(Object.keys(models["vendor-one"].variants), ["minimal", "max"]);
 });
 
+test("the catalog's service tiers reach magpie and config for aliased models", async (t) => {
+  const catalog = json(200, {
+    data: [
+      {
+        id: "codex/gpt-6.3-astra",
+        display_name: "GPT-6.3 Astra",
+        context_length: 1000,
+        max_output_tokens: 100,
+        reasoning: true,
+        service_tiers: [{ id: "priority", name: "Fast" }, "priority", " ", { id: " batch " }, { name: "missing-id" }, null],
+      },
+      { id: "plain/model", display_name: "Plain", context_length: 1000, max_output_tokens: 100 },
+      { id: "stringly/tiered", display_name: "Stringly", context_length: 1000, max_output_tokens: 100, service_tiers: ["priority", ""] },
+    ],
+  });
+  const server = await fixture(t, catalog, catalog);
+  const hook = await ArmorPlugin({}, { baseURL: server.baseURL, discover: true, minCompletion: 20 });
+  const config = {};
+  await hook.config(config);
+  const models = await hook.provider.models({ models: config.provider.armor.models });
+  for (const list of [config.provider.armor.models, models]) {
+    assert.deepEqual(list["codex-gpt-6.3-astra"].serviceTiers, ["priority", "batch"]);
+    assert.deepEqual(list["stringly-tiered"].serviceTiers, ["priority"]);
+    assert.equal(list["plain-model"].serviceTiers, undefined);
+  }
+});
+
+test("explicit models keep normalized service tiers", async (t) => {
+  const server = await fixture(t);
+  const hook = await ArmorPlugin({}, {
+    baseURL: server.baseURL,
+    discover: false,
+    models: { manual: { name: "Manual", serviceTiers: [{ id: "priority" }, "priority", " ", { id: "batch" }] } },
+  });
+  const config = {};
+  await hook.config(config);
+  const models = await hook.provider.models({ models: config.provider.armor.models });
+  for (const list of [config.provider.armor.models, models]) {
+    assert.deepEqual(list["manual"].serviceTiers, ["priority", "batch"]);
+  }
+});
+
 test("a thinking model's small output budget is raised to the floor", async (t) => {
   const server = await fixture(t, json(200, completion));
   const hook = await ArmorPlugin({}, {
