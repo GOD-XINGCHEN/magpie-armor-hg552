@@ -788,6 +788,55 @@ test("the catalog's reasoning levels reach magpie as variants", async (t) => {
   assert.deepEqual(Object.keys(models["quiet-model"].variants), ["low", "medium"]);
 });
 
+test("the catalog's modalities propagate to provider.models and config", async (t) => {
+  const catalog = json(200, {
+    data: [
+      {
+        id: "workbuddy/deepseek-v4.1-flash",
+        display_name: "DeepSeek V4.1 Flash",
+        context_length: 1000000,
+        max_output_tokens: 128000,
+        reasoning: true,
+        modalities: { input: ["text", "image"], output: ["text"] },
+      },
+      {
+        id: "google/gemini-3.8-flash",
+        display_name: "Gemini 3.8 Flash",
+        context_length: 1048576,
+        max_output_tokens: 65536,
+        modalities: { input: ["text", "image", "audio", "video", "pdf"], output: ["text", "image"] },
+      },
+      {
+        id: "plain/text-only",
+        display_name: "Plain Text",
+        context_length: 1000,
+        max_output_tokens: 100,
+      },
+    ],
+  });
+  const server = await fixture(t, catalog, catalog);
+  const hook = await ArmorPlugin({}, { baseURL: server.baseURL, discover: true, minCompletion: 20 });
+  const config = {};
+  await hook.config(config);
+  const models = await hook.provider.models({ models: {} });
+
+  const wb = models["workbuddy-deepseek-v4.1-flash"];
+  assert.equal(wb.capabilities.attachment, true);
+  assert.deepEqual(wb.capabilities.input, { text: true, audio: false, image: true, video: false, pdf: false });
+  assert.deepEqual(wb.capabilities.output, { text: true, audio: false, image: false, video: false, pdf: false });
+  assert.deepEqual(config.provider.armor.models["workbuddy-deepseek-v4.1-flash"].modalities, { input: ["text", "image"], output: ["text"] });
+
+  const gem = models["google-gemini-3.8-flash"];
+  assert.equal(gem.capabilities.attachment, true);
+  assert.deepEqual(gem.capabilities.input, { text: true, audio: true, image: true, video: true, pdf: true });
+  assert.deepEqual(gem.capabilities.output, { text: true, audio: false, image: true, video: false, pdf: false });
+
+  const plain = models["plain-text-only"];
+  assert.equal(plain.capabilities.attachment, false);
+  assert.deepEqual(plain.capabilities.input, { text: true, audio: false, image: false, video: false, pdf: false });
+  assert.deepEqual(plain.capabilities.output, { text: true, audio: false, image: false, video: false, pdf: false });
+});
+
 test("the efforts option overrides the catalog's levels", async (t) => {
   const catalog = json(200, {
     data: [{ id: "vendor/one", display_name: "One", context_length: 10, max_output_tokens: 10, reasoning: true, reasoning_levels: ["low"] }],

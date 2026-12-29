@@ -921,7 +921,7 @@ function replaceLastUserMessages(messages, text) {
           next.push(part);
         }
       }
-      m.content = replaced ? next : text;
+      m.content = replaced ? next : (next.length ? (text ? [{ type: "text", text }, ...next] : next) : text);
     } else m.content = text;
     break;
   }
@@ -1778,6 +1778,43 @@ export default async function ArmorPlugin(_input, options = {}) {
     return armorModelName(named);
   }
 
+  const MODALITIES = ["text", "audio", "image", "video", "pdf"];
+  function modalityList(raw) {
+    if (Array.isArray(raw)) {
+      const list = [...new Set(raw.map((v) => String(v || "").trim().toLowerCase()).filter((v) => MODALITIES.includes(v)))];
+      return list.length ? list : null;
+    }
+    if (raw && typeof raw === "object") {
+      const list = MODALITIES.filter((k) => Boolean(raw[k]));
+      return list.length ? list : null;
+    }
+    return null;
+  }
+  function modalitiesOf(row) {
+    if (!row || typeof row !== "object") return null;
+    const mods = row.modalities && typeof row.modalities === "object" ? row.modalities : null;
+    const caps = row.capabilities && typeof row.capabilities === "object" ? row.capabilities : null;
+    const arch = row.architecture && typeof row.architecture === "object" ? row.architecture : null;
+    const input = modalityList(mods?.input)
+      ?? modalityList(caps?.input)
+      ?? modalityList(row.inputs)
+      ?? modalityList(arch?.input_modalities)
+      ?? (row.image === true ? ["text", "image"] : null);
+    const output = modalityList(mods?.output)
+      ?? modalityList(caps?.output)
+      ?? modalityList(row.outputs)
+      ?? modalityList(arch?.output_modalities);
+    if (!input && !output) return null;
+    return {
+      input: input ?? ["text"],
+      output: output ?? ["text"],
+    };
+  }
+  function modalityFlags(list) {
+    const active = Array.isArray(list) && list.length ? list : ["text"];
+    return Object.fromEntries(MODALITIES.map((k) => [k, active.includes(k)]));
+  }
+
   async function discoverModels(modelMap, modelMeta, discoveredUpstreams) {
     if (!discover) return null;
     const modelsURL = new URL("models", configuredURL.href.replace(/\/?$/, "/"));
@@ -1806,6 +1843,7 @@ export default async function ArmorPlugin(_input, options = {}) {
         let id = base;
         for (let n = 2; used.has(id); n += 1) id = `${base}~${n}`;
         used.add(id);
+        const modalities = modalitiesOf(row);
         models[id] = {
           name: modelDisplayName(row, upstream),
           limit: {
@@ -1815,6 +1853,7 @@ export default async function ArmorPlugin(_input, options = {}) {
           // 目录说什么就信什么：说它不想就是不想，列了哪几档就是能选哪几档。
           reasoning: row.reasoning !== false,
           efforts: effortLevels(row),
+          ...(modalities ? { modalities } : {}),
         };
         modelMeta.set(id, models[id]);
         // 请求进来时 model 已经解析成上游 id 了：两个键都登记，预算地板才查得到。
@@ -1885,6 +1924,12 @@ export default async function ArmorPlugin(_input, options = {}) {
   function modelEntry(id, meta, upstream) {
     const limit = meta && meta.limit ? meta.limit : {};
     const persistent = persistentCapable(id, meta, upstream);
+    const modalities = modalitiesOf(meta);
+    const input = modalityFlags(modalities?.input);
+    const output = modalityFlags(modalities?.output);
+    const attachment = typeof meta?.attachment === "boolean"
+      ? meta.attachment
+      : Boolean(input.image || input.audio || input.video || input.pdf);
     return {
       id,
       providerID: providerId,
@@ -1906,10 +1951,10 @@ export default async function ArmorPlugin(_input, options = {}) {
         temperature: true,
         // 目录没表态时保持 true：宁可多给一个开关，也不假装模型不想。
         reasoning: meta && meta.reasoning === false ? false : true,
-        attachment: false,
+        attachment,
         toolcall: true,
-        input: { text: true, image: false, audio: false, video: false, pdf: false },
-        output: { text: true, image: false, audio: false, video: false, pdf: false },
+        input,
+        output,
         interleaved: false,
       },
       release_date: "",
@@ -1930,12 +1975,19 @@ export default async function ArmorPlugin(_input, options = {}) {
           const upstream = modelMap.get(id) ?? id;
           const variants = variantsOf(effortsFor(id, meta, upstream));
           const persistent = persistentCapable(id, meta, upstream);
+          const modalities = modalitiesOf(meta);
+          const input = modalityFlags(modalities?.input);
+          const attachment = typeof meta?.attachment === "boolean"
+            ? meta.attachment
+            : Boolean(input.image || input.audio || input.video || input.pdf);
           return [
             id,
             {
               name: (meta && meta.name) || id,
               ...(meta && meta.limit ? { limit: meta.limit } : {}),
               ...(meta && meta.reasoning === false ? {} : { reasoning: true }),
+              ...(modalities ? { modalities } : {}),
+              ...(attachment ? { attachment: true } : {}),
               ...(persistent ? { provider: { npm: "@ai-sdk/openai" } } : {}),
               ...(Object.keys(variants).length ? { variants } : {}),
             },
