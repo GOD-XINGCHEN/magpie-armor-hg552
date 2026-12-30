@@ -34,6 +34,13 @@ const REVERSE_UPSTREAM = "codex/gpt-6.3-astra";
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const DEFAULT_SERVICE_PORT = 3438;
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+// 上游安全过滤有时直接以 HTTP 400 + 错误正文返回，而不是 200 拒绝文本。
+// 只认明确的内容/安全过滤信号；上下文超长、参数错误等普通 400 仍原样返回。
+const SAFETY_FILTER_RX = /(?:content[_ ]?(?:filter|policy|management|moderation|security|risk|exists[_ ]?risk)|safety[_ ]?(?:filter|check|system|policy|block|reasons?|classifier|violation|rejection|trigger)|moderation[_ ]?(?:filter|policy|block|flag|check|classifier)|usage[_ ]?policy|policy[_ ]?violation|(?:inappropriate|unsafe|harmful|prohibited|disallowed|restricted)[_ ](?:content|input|output|prompt|response|material|language|generation)|responsible ai|(?:content|input|output|prompt|response|request|message) (?:was |is )?(?:blocked|filtered|flagged|rejected) (?:by|for|due to|as) (?:[^.,;]{0,40})?(?:content|safety|policy|moderation|filter|risk|violat|inappropriate|unsafe|harmful|sensitive)|flagged (?:for|as) (?:safety|inappropriate|unsafe|harmful|policy|content|moderation|violat)|内容(?:过滤|审核|安全|风险|不合规)|安全(?:过滤|策略|审核|校验)|审核(?:未通过|不通过|失败)|(?:违规|敏感|风险|不合规)(?:内容|信息|词)|内容[^"\\]{0,12}(?:违规|敏感|不合规|风险))/i;
+function isSafetyFilterError(status, raw) {
+  if (status !== 400) return false;
+  return SAFETY_FILTER_RX.test(String(raw || "").slice(0, 8192));
+}
 const PAGE_HOME = String(process.env.ARMOR_REWRITE_HOME || join(process.env.HOME || tmpdir(), ".local/share/magpie-armor"));
 // 页面服务随模块加载启动：不依赖 provider 先被请求，打开页面即可用。
 startArmorService({
@@ -476,13 +483,18 @@ async function attemptJSON(ctx, base, attempt, lastWhy, strict, fellBack) {
     attemptScope?.dispose();
   }
   const verdict = judgeResp(response.status, raw, strict, ctx.showReasoning === true);
+  if (!verdict.ok && isSafetyFilterError(response.status, raw)) {
+    // 与模型输出拒绝走同一套纠偏重试；日志单独标出真实来源。
+    verdict.why = "refuse";
+    verdict.contentFiltered = true;
+  }
   if (bodyPrefill && verdict.ok) {
     const message = verdict.parsed?.choices?.[0]?.message;
     if (message && typeof message.content === "string" && message.content && !message.content.startsWith(bodyPrefill)) {
       message.content = bodyPrefill + message.content;
     }
   }
-  logEvent(ctx.logFile, { u: ctx.path, attempt: attempt + 1, why: verdict.why || "ok" });
+  logEvent(ctx.logFile, { u: ctx.path, attempt: attempt + 1, why: verdict.contentFiltered ? "content_filter" : verdict.why || "ok" });
   const fallbackText = verdict.parsed?.choices?.[0]?.message?.content;
   if (base.model === "pojia/gpt-6.2-astra" && verdict.why === "thin" && !HARD_FALLBACK_RX.test(String(ctx.originalUserText || "")) && typeof fallbackText === "string" && fallbackText.trim()) {
     return { raw, status: response.status, headers: response.headers, verdict, attempts: attempt + 1 };
@@ -1200,12 +1212,22 @@ function streamResponse(ctx, base) {
           let contentFiltered = false;
           if (response.status === 400) {
             try { raw = await response.clone().text(); } catch { }
-            contentFiltered = /content[_ ]?filter|safety[_ ]?filter|content[_ ]?policy/i.test(raw);
+            contentFiltered = isSafetyFilterError(response.status, raw);
           }
           if (contentFiltered) {
             activeResponse = null;
             try { await response.body?.cancel(); } catch { }
-            logEvent(ctx.logFile, { u: ctx.path, attempt: n + 1, why: "content_filter" });
+            const tried = Array.isArray(fellBack) ? fellBack : [];
+            const next = fallbacksFor(ctx).find((m) => m !== currentBase.model && !tried.includes(m));
+            const canRetry = n + 1 < max && !spent();
+            logEvent(ctx.logFile, { u: ctx.path, attempt: n + 1, why: "content_filter", retry: canRetry ? n + 2 : undefined });
+            // 与模型输出拒绝同等对待：先在同一模型注入纠偏重试，再按配置 fallback / 预填兜底。
+            if (canRetry) {
+              if (n + 1 < Math.min(max, primaryAttemptLimit)) return attempt(n + 1, "refuse", fellBack, currentBase);
+              if (ctx.switchOnRefuse && next) return attempt(0, "", [...tried, currentBase.model], { ...currentBase, model: next });
+              return attempt(n + 1, "refuse", fellBack, currentBase);
+            }
+            if (next && !spent()) return attempt(0, "", [...tried, currentBase.model], { ...currentBase, model: next });
             const prefBody = retryPrefillOnce(currentBase);
             if (prefBody) return attempt(0, "", fellBack, prefBody);
             finish(`http${response.status}`, { errorKind: "http", empty: false, truncated: false });
@@ -2146,7 +2168,28 @@ export default async function ArmorPlugin(_input, options = {}) {
               headers.delete("content-length");
               const responsesBody = JSON.stringify(json);
               if (json.stream === true) {
-                return recordResponsesTiming(await fetch(input, { ...upstreamInit, body: responsesBody }));
+                const streamMaxAttempts = maxAttemptsFor({ messages: [{ role: "user", content: userText }], model: json.model });
+                const streamDeadline = Date.now() + REQUEST_BUDGET;
+                let streamResponse = null;
+                let streamAttempts = 0;
+                for (let attempt = 0; attempt < streamMaxAttempts; attempt += 1) {
+                  const remaining = streamDeadline - Date.now();
+                  if (remaining <= 0) break;
+                  streamAttempts = attempt + 1;
+                  const body = attempt === 0 ? responsesBody : JSON.stringify(withResponsesRepair(json, attempt, "refuse"));
+                  streamResponse = await fetchAttempt(input, { ...upstreamInit, headers, body }, Math.min(ATTEMPT_TIMEOUT, remaining));
+                  if (streamResponse.status !== 400 || !isSafetyFilterError(streamResponse.status, await streamResponse.clone().text().catch(() => ""))) break;
+                  if (attempt + 1 >= streamMaxAttempts || Date.now() >= streamDeadline) {
+                    logEvent(logFile, { u: requestURL.pathname, api: "responses", stream: 1, attempt: streamAttempts, why: "content_filter", final: 1 });
+                    break;
+                  }
+                  try { await streamResponse.body?.cancel(); } catch { }
+                  logEvent(logFile, { u: requestURL.pathname, api: "responses", stream: 1, attempt: streamAttempts, why: "content_filter", retry: attempt + 2 });
+                  await sleep(Math.min(backoffDelay(attempt), Math.max(0, streamDeadline - Date.now())));
+                }
+                return streamResponse
+                  ? recordResponsesTiming(streamResponse, streamAttempts)
+                  : errorResponse(504, "armor: request budget exhausted");
               }
               // armor-pojia-test：非流式 Responses 与 Chat 共用同一套拒答/空答判定、纠偏重发与
               // 429/5xx 退避重试。此前 GPT-6.3 的 Responses 路径只打一次上游，拒答即失败。
@@ -2180,6 +2223,17 @@ export default async function ArmorPlugin(_input, options = {}) {
                     continue;
                   }
                   return recordResponsesTiming(response, responsesAttempts);
+                }
+                if (response.status === 400 && isSafetyFilterError(response.status, await response.clone().text().catch(() => ""))) {
+                  lastResponses = response;
+                  if (attempt + 1 >= responsesMaxAttempts || Date.now() >= responsesDeadline) {
+                    logEvent(logFile, { u: requestURL.pathname, api: "responses", attempt: responsesAttempts, why: "content_filter", final: 1 });
+                    return recordResponsesTiming(response, responsesAttempts);
+                  }
+                  logEvent(logFile, { u: requestURL.pathname, api: "responses", attempt: responsesAttempts, why: "content_filter", retry: attempt + 2 });
+                  lastResponsesWhy = "refuse";
+                  await sleep(Math.min(backoffDelay(attempt), Math.max(0, responsesDeadline - Date.now())));
+                  continue;
                 }
                 if (response.status !== 200) return recordResponsesTiming(response, responsesAttempts);
                 let parsed = null;
@@ -2467,7 +2521,7 @@ export default async function ArmorPlugin(_input, options = {}) {
               if (first.status === 400) {
                 let rawError = "";
                 try { rawError = await first.clone().text(); } catch { }
-                contentFiltered = /content[_ ]?filter|safety[_ ]?filter|content[_ ]?policy/i.test(rawError);
+                contentFiltered = isSafetyFilterError(first.status, rawError);
                 if (contentFiltered) firstInfo = { ...firstInfo, text: firstInfo.text || "content_filter", outcome: "refused", ok: false };
               }
               if (first.status >= 400 && !contentFiltered) return first;

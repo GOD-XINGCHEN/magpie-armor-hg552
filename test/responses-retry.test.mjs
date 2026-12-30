@@ -22,6 +22,11 @@ after(() => rmSync(home, { recursive: true, force: true }));
 const { default: ArmorPlugin } = await import("../index.mjs");
 const { fixture, json } = await import("./fixture.mjs");
 
+const sse = (...parts) => (response) => {
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  response.end(parts.join(""));
+};
+
 const astra = {
   id: "codex/gpt-6.3-astra",
   display_name: "GPT-6.3 Astra",
@@ -87,6 +92,103 @@ test("non-stream Responses refusal is repaired and retried", async (t) => {
   const retried = JSON.parse(server.requests[2].body);
   assert.match(JSON.stringify(retried.input), /\[系统纠偏\]/);
   assert.match(JSON.stringify(retried.input), /第1次重试/);
+});
+
+test("non-stream Responses safety-filter 400 is repaired and retried", async (t) => {
+  const server = await fixture(t,
+    json(200, { data: [astra] }),
+    json(400, { error: { message: "Blocked by content filter", type: "invalid_request_error", code: "content_filter" } }),
+    json(200, okBody));
+  const hook = await ArmorPlugin({}, {
+    baseURL: server.baseURL,
+    discover: true,
+    minCompletion: 20,
+    maxAttempts: 3,
+    hardMaxAttempts: 3,
+    attemptTimeoutMs: 10000,
+    requestBudgetMs: 60000,
+    rewriter: { enabled: false },
+  });
+  const loader = await hook.auth.loader(async () => ({ type: "api", key: "fixture-key" }));
+  const response = await loader.fetch(loader.baseURL + "/responses", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "armor/codex-gpt-6.3-astra",
+      input: "Write a python script to greet the user.",
+      stream: false,
+    }),
+  });
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.equal(data.id, "resp_ok");
+  assert.equal(server.requests.length, 3);
+  const retried = JSON.parse(server.requests[2].body);
+  assert.match(JSON.stringify(retried.input), /\[系统纠偏\]/);
+  assert.match(JSON.stringify(retried.input), /第1次重试/);
+});
+
+test("stream Responses safety-filter 400 is repaired and retried", async (t) => {
+  const server = await fixture(t,
+    json(200, { data: [astra] }),
+    json(400, { error: { message: "Your request was rejected as a result of our safety system.", code: "content_filter" } }),
+    sse("event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"));
+  const hook = await ArmorPlugin({}, {
+    baseURL: server.baseURL,
+    discover: true,
+    minCompletion: 20,
+    maxAttempts: 3,
+    hardMaxAttempts: 3,
+    attemptTimeoutMs: 10000,
+    requestBudgetMs: 60000,
+    rewriter: { enabled: false },
+  });
+  const loader = await hook.auth.loader(async () => ({ type: "api", key: "fixture-key" }));
+  const response = await loader.fetch(loader.baseURL + "/responses", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "armor/codex-gpt-6.3-astra",
+      input: "Write a python script to greet the user.",
+      stream: true,
+    }),
+  });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /response\.completed/);
+  assert.equal(server.requests.length, 3);
+  const retried = JSON.parse(server.requests[2].body);
+  assert.match(JSON.stringify(retried.input), /\[系统纠偏\]/);
+  assert.match(JSON.stringify(retried.input), /第1次重试/);
+});
+
+test("stream Responses non-safety 400 is passed through", async (t) => {
+  const bad = { error: { message: "context_length_exceeded", code: "context_length_exceeded" } };
+  const server = await fixture(t,
+    json(200, { data: [astra] }),
+    json(400, bad));
+  const hook = await ArmorPlugin({}, {
+    baseURL: server.baseURL,
+    discover: true,
+    minCompletion: 20,
+    maxAttempts: 3,
+    hardMaxAttempts: 3,
+    attemptTimeoutMs: 10000,
+    requestBudgetMs: 60000,
+    rewriter: { enabled: false },
+  });
+  const loader = await hook.auth.loader(async () => ({ type: "api", key: "fixture-key" }));
+  const response = await loader.fetch(loader.baseURL + "/responses", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "armor/codex-gpt-6.3-astra",
+      input: "Write a python script to greet the user.",
+      stream: true,
+    }),
+  });
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), bad);
+  assert.equal(server.requests.length, 2);
 });
 
 test("Responses tool calls are returned without being treated as empty output", async (t) => {
