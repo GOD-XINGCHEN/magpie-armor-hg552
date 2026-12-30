@@ -2230,6 +2230,7 @@ export default async function ArmorPlugin(_input, options = {}) {
                     logEvent(logFile, { u: requestURL.pathname, api: "responses", attempt: responsesAttempts, why: "content_filter", final: 1 });
                     return recordResponsesTiming(response, responsesAttempts);
                   }
+                  await response.body?.cancel?.().catch(() => { });
                   logEvent(logFile, { u: requestURL.pathname, api: "responses", attempt: responsesAttempts, why: "content_filter", retry: attempt + 2 });
                   lastResponsesWhy = "refuse";
                   await sleep(Math.min(backoffDelay(attempt), Math.max(0, responsesDeadline - Date.now())));
