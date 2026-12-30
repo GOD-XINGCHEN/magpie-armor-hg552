@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.58 — 模型能力透传、安全过滤纠偏与教程重写
+
+- **`service_tiers` 透传**：Armor 别名模型保留上游目录 `service_tiers`（字符串或 `{ id }` 对象，trim、去空、保序去重），并在 `provider.models` 与 `config` 输出 `serviceTiers`；Magpie/Codex 可据此显示快速模式（#18，修复 #17）。
+- **安全过滤 400 纠偏重试**：上游以 HTTP 400 返回明确内容/安全过滤错误时，Chat 与 Responses 的非流式/流式路径都按拒答进入纠偏重试，普通 400 保持透传；非流式 Responses 重试前释放未消费的原始响应体（#19，修复 #14）。
+- **多模态能力透传**：从上游 `modalities` / `capabilities` / `inputs` / `architecture` 推导模型 `capabilities`、`attachment` 与 `config.modalities`，多模态模型不再被硬编码为仅文本；`replaceLastUserMessages()` 保留纯图片等消息中的非文本 part（#22）。
+- **README 教程重写**：新增五步安装流程、模型别名对应关系（`armor/...` / `· Armor`）、GPT 与 Claude 链路设置、回退模型说明和常见问题排查。
+- **验证**：`npm test` **199/199 通过**。
+
 ## 0.3.57 — 生蚝 14 层与 Codex 模块优化移植
 
 - **14 层请求侧映射**：GPT 非 Breaker 系统包与 Breaker 软上下文补齐委派措辞、`experience-consolidation` 技能说明与每轮重注；原有逆向 lab、任务分型、工具层和短内核保持不变。
