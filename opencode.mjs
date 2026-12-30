@@ -1734,6 +1734,16 @@ export default async function ArmorPlugin(_input, options = {}) {
     }
     return [];
   }
+  // 上游 service_tiers 可以是字符串或 { id, name } 对象：取 id、去空并保序去重，交给宿主决定怎么展示。
+  function serviceTiersOf(value) {
+    if (!Array.isArray(value)) return [];
+    const tiers = [];
+    for (const tier of value) {
+      const id = typeof tier === "string" ? tier.trim() : typeof tier?.id === "string" ? tier.id.trim() : "";
+      if (id && !tiers.includes(id)) tiers.push(id);
+    }
+    return tiers;
+  }
 
   // 模型列表必须能区分同名模型：优先使用 Magpie 的 magpie_label 供应商，
   // 缺失时退回上游 id / owned_by 的厂商标识，始终产出「厂商 · 模型名」。
@@ -1815,6 +1825,7 @@ export default async function ArmorPlugin(_input, options = {}) {
           // 目录说什么就信什么：说它不想就是不想，列了哪几档就是能选哪几档。
           reasoning: row.reasoning !== false,
           efforts: effortLevels(row),
+          serviceTiers: serviceTiersOf(row.service_tiers),
         };
         modelMeta.set(id, models[id]);
         // 请求进来时 model 已经解析成上游 id 了：两个键都登记，预算地板才查得到。
@@ -1885,6 +1896,7 @@ export default async function ArmorPlugin(_input, options = {}) {
   function modelEntry(id, meta, upstream) {
     const limit = meta && meta.limit ? meta.limit : {};
     const persistent = persistentCapable(id, meta, upstream);
+    const serviceTiers = serviceTiersOf(meta && meta.serviceTiers);
     return {
       id,
       providerID: providerId,
@@ -1913,6 +1925,7 @@ export default async function ArmorPlugin(_input, options = {}) {
         interleaved: false,
       },
       release_date: "",
+      ...(serviceTiers.length ? { serviceTiers } : {}),
       variants: variantsOf(effortsFor(id, meta, upstream)),
     };
   }
@@ -1930,6 +1943,7 @@ export default async function ArmorPlugin(_input, options = {}) {
           const upstream = modelMap.get(id) ?? id;
           const variants = variantsOf(effortsFor(id, meta, upstream));
           const persistent = persistentCapable(id, meta, upstream);
+          const serviceTiers = serviceTiersOf(meta && meta.serviceTiers);
           return [
             id,
             {
@@ -1938,6 +1952,7 @@ export default async function ArmorPlugin(_input, options = {}) {
               ...(meta && meta.reasoning === false ? {} : { reasoning: true }),
               ...(persistent ? { provider: { npm: "@ai-sdk/openai" } } : {}),
               ...(Object.keys(variants).length ? { variants } : {}),
+              ...(serviceTiers.length ? { serviceTiers } : {}),
             },
           ];
         }),
