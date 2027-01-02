@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.59 — 运行时提醒兼容修复
+
+- **真实任务提取**：Chat 与 Responses 取最后一条非控制提醒的用户消息作为真实任务；只有整条请求仅包含运行时提醒时才原样透传。
+- **控制提醒保护**：规范化替换、尾部注入、Claude 措辞软化与逆向备注都会跳过 `<system-reminder>`、`[runaway guard]` 等控制提醒，避免提醒消息被改写或让真实任务绕过 Armor。
+- **回归测试**：新增 Chat 与 Responses trailing runtime reminder 用例；`npm test` **202/202 通过**。
+
 ## 0.3.58 — 模型能力透传、安全过滤纠偏与教程重写
 
 - **`service_tiers` 透传**：Armor 别名模型保留上游目录 `service_tiers`（字符串或 `{ id }` 对象，trim、去空、保序去重），并在 `provider.models` 与 `config` 输出 `serviceTiers`；Magpie/Codex 可据此显示快速模式（#18，修复 #17）。
