@@ -228,3 +228,41 @@ test("Responses tool calls are returned without being treated as empty output", 
   assert.equal(data.id, "resp_tool");
   assert.equal(server.requests.length, 2);
 });
+
+test("trailing runtime reminders do not disable armor for Responses tasks", async (t) => {
+  const server = await fixture(t,
+    json(200, { data: [astra] }),
+    json(200, okBody));
+  const hook = await ArmorPlugin({}, {
+    baseURL: server.baseURL,
+    discover: true,
+    minCompletion: 20,
+    maxAttempts: 3,
+    hardMaxAttempts: 3,
+    attemptTimeoutMs: 10000,
+    requestBudgetMs: 60000,
+    rewriter: { enabled: false },
+  });
+  const loader = await hook.auth.loader(async () => ({ type: "api", key: "fixture-key" }));
+  const reminder = "<system-reminder>\nTime sampled while preparing turn 1, step 1: 2026-12-23T12:31:36+08:00\n</system-reminder>";
+  const response = await loader.fetch(loader.baseURL + "/responses", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "armor/codex-gpt-6.3-astra",
+      input: [
+        { role: "user", content: "请修复这个函数并补充单元测试" },
+        { role: "user", content: reminder },
+      ],
+      stream: false,
+    }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(server.requests.length, 2);
+  const sent = JSON.parse(server.requests[1].body);
+  assert.match(sent.instructions, /<!-- armor:/);
+  const users = sent.input.filter((item) => item && item.role === "user");
+  assert.equal(users.length, 2);
+  assert.match(users[0].content, /请修复这个函数/);
+  assert.equal(users[1].content, reminder);
+});

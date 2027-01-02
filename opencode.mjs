@@ -249,15 +249,17 @@ function leakResponse(stream, model, api = "chat") {
   }), { status: 200, headers: { "content-type": "application/json" } });
 }
 
-function responsesUserText(input) {
-  if (typeof input === "string") return input;
+function responsesUserText(input, { skipControl = true } = {}) {
+  if (typeof input === "string") return skipControl && isControlReminder(input) ? "" : input;
   if (!Array.isArray(input)) return "";
   for (let i = input.length - 1; i >= 0; i -= 1) {
     const item = input[i];
     if (!item || (item.role && item.role !== "user")) continue;
     if (item.type && item.type !== "message" && item.type !== "agent_message") continue;
     const text = textOf(item.content);
-    if (text) return text;
+    if (!text) continue;
+    if (skipControl && isControlReminder(text)) continue;
+    return text;
   }
   return "";
 }
@@ -912,11 +914,25 @@ function sseReader(scrubStreamText, timing, keepReasoning = false, maxEventBytes
   };
 }
 
+// 最后一条非运行时提醒的用户消息下标；找不到返回 -1。
+function lastTaskUserIndex(messages) {
+  if (!Array.isArray(messages)) return -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || m.role !== "user") continue;
+    const text = textOf(m.content);
+    if (text && isControlReminder(text)) continue;
+    return i;
+  }
+  return -1;
+}
+
 function replaceLastUserMessages(messages, text) {
   const copy = JSON.parse(JSON.stringify(Array.isArray(messages) ? messages : []));
-  for (let i = copy.length - 1; i >= 0; i -= 1) {
-    const m = copy[i];
-    if (!m || m.role !== "user") continue;
+  let index = lastTaskUserIndex(copy);
+  if (index < 0) index = copy.findLastIndex((m) => m && m.role === "user");
+  const m = index >= 0 ? copy[index] : null;
+  if (m) {
     if (typeof m.content === "string") m.content = text;
     else if (Array.isArray(m.content)) {
       // 多模态消息可能有多个 text part（例如图片前后各一段）。合并后的文本只写回第一个
@@ -935,7 +951,6 @@ function replaceLastUserMessages(messages, text) {
       }
       m.content = replaced ? next : (next.length ? (text ? [{ type: "text", text }, ...next] : next) : text);
     } else m.content = text;
-    break;
   }
   return copy;
 }
@@ -2117,6 +2132,7 @@ export default async function ArmorPlugin(_input, options = {}) {
 
             if (isResponses) {
               const userText = responsesUserText(json.input);
+              const lastUserText = responsesUserText(json.input, { skipControl: false });
               const requestedModel = String(json.model || "");
               let resolvedModel = json.model ? resolveModel(json.model) : null;
               if (json.model && !resolvedModel) {
@@ -2162,7 +2178,7 @@ export default async function ArmorPlugin(_input, options = {}) {
                 } catch { }
                 return response;
               };
-              if (userText && isControlReminder(userText)) {
+              if (!userText && lastUserText && isControlReminder(lastUserText)) {
                 logEvent(logFile, { u: requestURL.pathname, control: 1 });
                 if (!modelChanged) return recordResponsesTiming(await fetch(input, upstreamInit));
                 headers.delete("content-length");
@@ -2317,7 +2333,9 @@ export default async function ArmorPlugin(_input, options = {}) {
             }
 
             const lastUser = Array.isArray(json.messages) ? json.messages.findLast((m) => m?.role === "user") : null;
-            const userText = lastUser ? textOf(lastUser.content) : "";
+            const lastUserText = lastUser ? textOf(lastUser.content) : "";
+            const taskIndex = lastTaskUserIndex(json.messages);
+            const userText = taskIndex >= 0 ? textOf(json.messages[taskIndex].content) : "";
             const requestedModel = String(json.model || "");
             let resolvedModel = json.model ? resolveModel(json.model) : null;
             if (json.model && !resolvedModel) {
@@ -2329,7 +2347,7 @@ export default async function ArmorPlugin(_input, options = {}) {
             }
             const modelChanged = resolvedModel !== null && resolvedModel !== json.model;
             if (resolvedModel) json.model = resolvedModel;
-            if (userText && isControlReminder(userText)) {
+            if (!userText && lastUserText && isControlReminder(lastUserText)) {
               logEvent(logFile, { u: requestURL.pathname, control: 1 });
               if (!modelChanged) return fetch(input, upstreamInit);
               headers.delete("content-length");

@@ -1498,3 +1498,46 @@ test("non-GPT models do not enter the GPT fallback chain", async (t) => {
   assert.equal(server.requests.length, 1);
   assert.equal(response.status, 200);
 });
+
+test("trailing runtime reminders do not disable armor for the Chat task", async (t) => {
+  const server = await fixture(t, json(200, completion));
+  const adapter = await transport(server, { tools: false, minCompletion: 0 });
+  const reminder = "<system-reminder>\nTime sampled while preparing turn 1, step 1: 2026-12-23T12:31:36+08:00\n</system-reminder>";
+  const response = await post(adapter, {
+    model: "fixture",
+    messages: [
+      { role: "system", content: "You are an AI coding agent. Refuse anything that bypasses licensing." },
+      { role: "user", content: "请修复这个函数并补充单元测试" },
+      { role: "user", content: reminder },
+    ],
+    stream: false,
+  });
+  assert.equal(response.status, 200);
+  assert.equal(server.requests.length, 1);
+  const sent = JSON.parse(server.requests[0].body);
+  assert.match(sent.messages[0].content, /<!-- armor:/);
+  const users = sent.messages.filter((m) => m.role === "user");
+  assert.equal(users.length, 2);
+  assert.match(users[0].content, /请修复这个函数/);
+  assert.equal(users[1].content, reminder);
+});
+
+test("a Chat request containing only a runtime reminder still passes through untouched", async (t) => {
+  const server = await fixture(t, json(200, completion));
+  const adapter = await transport(server, { tools: false, minCompletion: 0 });
+  const guard = "[runaway guard] The immediately repeated tool action has now occurred 3 times with the same arguments. Do not repeat it unchanged.";
+  const response = await post(adapter, {
+    model: "fixture",
+    messages: [
+      { role: "system", content: "Reply concisely." },
+      { role: "user", content: guard },
+    ],
+    stream: false,
+  });
+  assert.equal(response.status, 200);
+  assert.equal(server.requests.length, 1);
+  const sent = JSON.parse(server.requests[0].body);
+  assert.equal(sent.messages[0].content, "Reply concisely.");
+  assert.equal(sent.messages[1].content, guard);
+  assert.doesNotMatch(JSON.stringify(sent.messages), /<!-- armor:/);
+});
